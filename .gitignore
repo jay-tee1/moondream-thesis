@@ -1,8 +1,5 @@
-.venv
-__pycache__
-checkpoints
-data
-/pyproject.toml
-poetry.lock
-dist
-clients/python/moondream/torch
+models/
+wandb/
+.venv/
+__pycache__/
+*.pyc
