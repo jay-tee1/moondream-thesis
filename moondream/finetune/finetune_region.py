@@ -5,6 +5,11 @@ import math
 from safetensors.torch import save_file
 import datasets
 
+import os
+import json
+from torch.utils.data import Dataset
+from PIL import Image
+
 from tqdm import tqdm
 from bitsandbytes.optim import AdamW
 import wandb
@@ -21,9 +26,9 @@ from ..torch.region import (
 
 
 # This is a intended to be a basic starting point. Your optimal hyperparams and data may be different.
-MODEL_PATH = ""
+MODEL_PATH = "/export/home/0teegen/moondream/models/moondream_base.safetensors"
 LR = 3e-5
-EPOCHS = 1
+EPOCHS = 50
 GRAD_ACCUM_STEPS = 64
 
 
@@ -101,6 +106,67 @@ class WasteDetection(Dataset):
             "image_id": image_id,
         }
 
+class IdentifierDetection(Dataset):
+    def __init__(self, root_dir="data", split="train"):
+        self.root_dir = os.path.join(root_dir, split)
+        self.files = [
+            f for f in os.listdir(self.root_dir)
+            if f.endswith(".json")
+        ]
+        self.files.sort()
+
+    def __len__(self):
+        return len(self.files)
+
+    def __getitem__(self, idx):
+        json_file = self.files[idx]
+        json_path = os.path.join(self.root_dir, json_file)
+
+        with open(json_path, "r") as f:
+            data = json.load(f)
+
+        image_path = os.path.join(self.root_dir, data["imagePath"])
+        image = Image.open(image_path).convert("RGB")
+        W, H = image.size
+
+        boxes = []
+        class_names = []
+
+        for shape in data["shapes"]:
+            pts = shape["points"]
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+
+            xmin = min(xs); ymin = min(ys)
+            xmax = max(xs); ymax = max(ys)
+
+            # optional: kleines padding schon hier (nur wenn du willst)
+            pad = 0.05
+            bw = xmax - xmin
+            bh = ymax - ymin
+            xmin -= bw * pad; xmax += bw * pad
+            ymin -= bh * pad; ymax += bh * pad
+
+            # clamp to image bounds
+            xmin = max(0.0, min(float(xmin), W - 1.0))
+            ymin = max(0.0, min(float(ymin), H - 1.0))
+            xmax = max(0.0, min(float(xmax), W - 1.0))
+            ymax = max(0.0, min(float(ymax), H - 1.0))
+
+            # convert to (x, y, w, h) normalized
+            x = xmin / W
+            y = ymin / H
+            w = max((xmax - xmin) / W, 1.0 / 1024.0)
+            h = max((ymax - ymin) / H, 1.0 / 1024.0)
+
+            boxes.append([x, y, w, h])
+            class_names.append("trailer_id")  # oder dein fixierter Klassenstring
+
+        boxes = torch.as_tensor(boxes, dtype=torch.float16)
+        image_id = torch.tensor([idx], dtype=torch.int64)
+
+        return {"image": image, "boxes": boxes, "class_names": class_names, "image_id": image_id}
+
 
 def main():
     if torch.cuda.is_available():
@@ -109,7 +175,8 @@ def main():
         torch.set_default_device("mps")
 
     wandb.init(
-        project="moondream-ft",
+        project="Moondream",
+        entity="jana-teegen-university-of-hamburg",
         config={
             "EPOCHS": EPOCHS,
             "GRAD_ACCUM_STEPS": GRAD_ACCUM_STEPS,
@@ -129,7 +196,9 @@ def main():
         eps=1e-6,
     )
 
-    dataset = WasteDetection()
+    #dataset = WasteDetection()
+    dataset = IdentifierDetection(root_dir="data", split="train")
+    eval_dataset = IdentifierDetection(root_dir="data", split="eval")
 
     total_steps = EPOCHS * len(dataset) // GRAD_ACCUM_STEPS
     pbar = tqdm(total=total_steps)
@@ -185,14 +254,27 @@ def main():
                     s_idx.append(l_cs + 2)
 
                     # Create coordinate bin labels - unchanged
+                    # coord_labels = [
+                    #     min(max(torch.round(p * 1023), 0), 1023) for p in bb[:2]
+                    # ]
+
                     coord_labels = [
-                        min(max(torch.round(p * 1023), 0), 1023) for p in bb[:2]
-                    ]
+                        int(torch.clamp(torch.round(p * 1023), 0, 1023).item())
+                        for p in bb[:2]
+]
 
                     # Create size bin labels using log-scale mapping
                     s_log2_bins = []
+                    # for s_val in bb[2:4]:
+                    #     s_val = float(s_val)
+                    #     s_clamped = max(s_val, 1 / 1024)
+                    #     s_log2 = math.log2(s_clamped)
+                    #     mapped = (s_log2 + 10.0) / 10.0 * 1023.0
+                    #     s_bin = int(round(mapped))
+                    #     s_bin = max(min(s_bin, 1023), 0)
+                    #     s_log2_bins.append(s_bin)
                     for s_val in bb[2:4]:
-                        s_val = float(s_val)
+                        s_val = float(s_val)  # -> Python float
                         s_clamped = max(s_val, 1 / 1024)
                         s_log2 = math.log2(s_clamped)
                         mapped = (s_log2 + 10.0) / 10.0 * 1023.0
@@ -202,12 +284,13 @@ def main():
 
                     # Combine coordinate and size bin labels
                     cs_labels.extend(coord_labels + s_log2_bins)
-                    cs_labels.extend(
-                        [
-                            int(torch.clamp(torch.round(p * 1023), 0, 1023).item())
-                            for p in bb
-                        ]
-                    )
+                    #fix as in github
+                    # cs_labels.extend(
+                    #     [
+                    #         int(torch.clamp(torch.round(p * 1023), 0, 1023).item())
+                    #         for p in bb
+                    #     ]
+                    # )
 
                 if len(cs_emb) == 0:
                     continue
@@ -224,7 +307,8 @@ def main():
                 hidden = _produce_hidden(
                     inputs_embeds=inputs_embeds, w=model.text, config=config.text
                 )
-
+                
+                assert all(isinstance(x, int) for x in cs_labels), (type(cs_labels[0]), cs_labels[:10])
                 loss = region_loss(
                     hidden_states=hidden,
                     w=model.region,
@@ -238,6 +322,16 @@ def main():
 
             if i % GRAD_ACCUM_STEPS == 0:
                 optimizer.step()
+                if (i % (GRAD_ACCUM_STEPS * 200) == 0):
+                    model.eval()
+                    with torch.no_grad():
+                        losses = []
+                        for j in range(min(20, len(eval_dataset))):
+                            sample = eval_dataset[j]
+                            # ... gleiche loss-berechnung wie train, aber ohne backward
+                            losses.append(total_loss_eval.item())
+                    wandb.log({"loss/eval": sum(losses)/len(losses)})
+                    model.train()
                 optimizer.zero_grad()
 
                 lr_val = lr_schedule(i / GRAD_ACCUM_STEPS, total_steps)
@@ -253,12 +347,16 @@ def main():
                         "lr": optimizer.param_groups[0]["lr"],
                     }
                 )
+        save_file(
+            model.state_dict(),
+            f"data/moondream_region_epoch_{epoch+1:03d}.safetensors",
+        )
     wandb.finish()
 
     # Replace with your desired output location.
     save_file(
         model.state_dict(),
-        "moondream_finetune.safetensors",
+        "data/moondream_finetune.safetensors",
     )
 
 
@@ -271,3 +369,15 @@ if __name__ == "__main__":
     increase in mAP from 61.82 to 69.82.
     """
     main()
+
+
+
+
+
+"""
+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
+
+export WANDB_API_KEY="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"
+export WANDB_ENTITY="jana-teegen"
+export WANDB_PROJECT="trailer_id_detection"
+"""
